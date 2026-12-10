@@ -1,0 +1,9 @@
+FROM --platform=linux/arm64 alpine:3.24
+RUN adduser -D -u 1000 supabase
+RUN apk add --no-cache ca-certificates
+COPY auth-arm64 /usr/local/bin/auth
+COPY migrations /usr/local/etc/auth/migrations/
+RUN chmod +x /usr/local/bin/auth && ln -s /usr/local/bin/auth /usr/local/bin/gotrue
+ENV GOTRUE_DB_MIGRATIONS_PATH=/usr/local/etc/auth/migrations
+USER supabase
+CMD ["auth"]

@@ -1,0 +1,194 @@
+{
+  "base": "http://127.0.0.1:9999",
+  "cases": [
+    {
+      "elapsed_ms": 0.425,
+      "error": null,
+      "name": "health",
+      "shape": {
+        "email": null,
+        "error": null,
+        "has_access_token": false,
+        "has_user": false,
+        "keys": [
+          "description",
+          "name",
+          "version"
+        ],
+        "msg": null
+      },
+      "status": 200
+    },
+    {
+      "elapsed_ms": 0.99,
+      "error": null,
+      "name": "settings",
+      "shape": {
+        "email": null,
+        "error": null,
+        "has_access_token": false,
+        "has_user": false,
+        "keys": [
+          "disable_signup",
+          "external",
+          "mailer_autoconfirm",
+          "phone_autoconfirm",
+          "saml_enabled",
+          "sms_provider"
+        ],
+        "msg": null
+      },
+      "status": 200
+    },
+    {
+      "elapsed_ms": 82.447,
+      "error": null,
+      "name": "signup",
+      "shape": {
+        "email": null,
+        "error": null,
+        "has_access_token": true,
+        "has_user": true,
+        "keys": [
+          "access_token",
+          "expires_at",
+          "expires_in",
+          "refresh_token",
+          "token_type",
+          "user"
+        ],
+        "msg": null
+      },
+      "status": 200
+    },
+    {
+      "elapsed_ms": 66.559,
+      "error": null,
+      "name": "token",
+      "shape": {
+        "email": null,
+        "error": null,
+        "has_access_token": true,
+        "has_user": true,
+        "keys": [
+          "access_token",
+          "expires_at",
+          "expires_in",
+          "refresh_token",
+          "token_type",
+          "user"
+        ],
+        "msg": null
+      },
+      "status": 200
+    },
+    {
+      "elapsed_ms": 2.276,
+      "error": null,
+      "name": "user",
+      "shape": {
+        "email": "goal-local-1791908472781@example.com",
+        "error": null,
+        "has_access_token": false,
+        "has_user": false,
+        "keys": [
+          "app_metadata",
+          "aud",
+          "confirmed_at",
+          "created_at",
+          "email",
+          "email_confirmed_at",
+          "id",
+          "identities",
+          "is_anonymous",
+          "last_sign_in_at",
+          "phone",
+          "role",
+          "updated_at",
+          "user_metadata"
+        ],
+        "msg": null
+      },
+      "status": 200
+    },
+    {
+      "elapsed_ms": 4.02,
+      "error": null,
+      "name": "logout",
+      "shape": {
+        "body_type": "NoneType"
+      },
+      "status": 204
+    },
+    {
+      "elapsed_ms": 63.777,
+      "error": null,
+      "name": "admin_create",
+      "shape": {
+        "email": "admin-local-1791908472938@example.com",
+        "error": null,
+        "has_access_token": false,
+        "has_user": false,
+        "keys": [
+          "app_metadata",
+          "aud",
+          "created_at",
+          "email",
+          "email_confirmed_at",
+          "id",
+          "identities",
+          "is_anonymous",
+          "phone",
+          "role",
+          "updated_at",
+          "user_metadata"
+        ],
+        "msg": null
+      },
+      "status": 200
+    },
+    {
+      "elapsed_ms": 1.901,
+      "error": null,
+      "name": "admin_list",
+      "shape": {
+        "email": null,
+        "error": null,
+        "has_access_token": false,
+        "has_user": false,
+        "keys": [
+          "aud",
+          "users"
+        ],
+        "msg": null
+      },
+      "status": 200
+    }
+  ],
+  "email": "goal-local-1791908472781@example.com",
+  "label": "local",
+  "load": [
+    {
+      "concurrency": 24,
+      "elapsed_seconds": 0.23660229300003266,
+      "errors": 0,
+      "p50_ms": 8.377911999559728,
+      "p95_ms": 15.040371999930358,
+      "p99_ms": 17.089990997192217,
+      "path": "/health",
+      "requests": 600,
+      "rps": 2535.901036258838
+    },
+    {
+      "concurrency": 24,
+      "elapsed_seconds": 0.24317875699853175,
+      "errors": 0,
+      "p50_ms": 8.605207000073278,
+      "p95_ms": 14.900136000505881,
+      "p99_ms": 20.030399999086512,
+      "path": "/settings",
+      "requests": 600,
+      "rps": 2467.320778367259
+    }
+  ]
+}

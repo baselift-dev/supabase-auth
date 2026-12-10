@@ -1,0 +1,1161 @@
+package conf
+
+import (
+	"bytes"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"text/template"
+	"time"
+
+	"github.com/gobwas/glob"
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/joho/godotenv"
+	"github.com/kelseyhightower/envconfig"
+	"github.com/lestrrat-go/jwx/v2/jwk"
+)
+
+const defaultMinPasswordLength int = 6
+const defaultChallengeExpiryDuration float64 = 300
+const defaultFactorExpiryDuration time.Duration = 300 * time.Second
+const defaultFlowStateExpiryDuration time.Duration = 300 * time.Second
+
+// See: https://www.postgresql.org/docs/7.0/syntax525.htm
+var postgresNamesRegexp = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`)
+
+// See: https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md
+// We use 4 * Math.ceil(n/3) to obtain unpadded length in base 64
+// So this 4 * Math.ceil(24/3) = 32 and 4 * Math.ceil(64/3) = 88 for symmetric secrets
+// Since Ed25519 key is 32 bytes so we have 4 * Math.ceil(32/3) = 44
+var symmetricSecretFormat = regexp.MustCompile(`^v1,whsec_[A-Za-z0-9+/=]{32,88}`)
+var asymmetricSecretFormat = regexp.MustCompile(`^v1a,whpk_[A-Za-z0-9+/=]{44,}:whsk_[A-Za-z0-9+/=]{44,}$`)
+
+// Time is used to represent timestamps in the configuration, as envconfig has
+// trouble parsing empty strings, due to time.Time.UnmarshalText().
+type Time struct {
+	time.Time
+}
+
+func (t *Time) UnmarshalText(text []byte) error {
+	trimed := bytes.TrimSpace(text)
+
+	if len(trimed) < 1 {
+		t.Time = time.Time{}
+	} else {
+		if err := t.Time.UnmarshalText(trimed); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// OAuthProviderConfiguration holds all config related to external account providers.
+type OAuthProviderConfiguration struct {
+	ClientID       []string `json:"client_id" split_words:"true"`
+	Secret         string   `json:"secret"`
+	RedirectURI    string   `json:"redirect_uri" split_words:"true"`
+	URL            string   `json:"url"`
+	ApiURL         string   `json:"api_url" split_words:"true"`
+	Enabled        bool     `json:"enabled"`
+	SkipNonceCheck bool     `json:"skip_nonce_check" split_words:"true"`
+}
+
+type AnonymousProviderConfiguration struct {
+	Enabled bool `json:"enabled" default:"false"`
+}
+
+type EmailProviderConfiguration struct {
+	Enabled bool `json:"enabled" default:"true"`
+}
+
+// DBConfiguration holds all the database related configuration.
+type DBConfiguration struct {
+	Driver    string `json:"driver"`
+	URL       string `json:"url" envconfig:"DATABASE_URL"`
+	Namespace string `json:"namespace" envconfig:"DB_NAMESPACE" default:"auth"`
+	// MaxPoolSize defaults to 0 (unlimited).
+	MaxPoolSize       int           `json:"max_pool_size" split_words:"true"`
+	MaxIdlePoolSize   int           `json:"max_idle_pool_size" split_words:"true"`
+	ConnMaxLifetime   time.Duration `json:"conn_max_lifetime,omitempty" split_words:"true"`
+	ConnMaxIdleTime   time.Duration `json:"conn_max_idle_time,omitempty" split_words:"true"`
+	HealthCheckPeriod time.Duration `json:"health_check_period" split_words:"true"`
+	MigrationsPath    string        `json:"migrations_path" split_words:"true" default:"./migrations"`
+	CleanupEnabled    bool          `json:"cleanup_enabled" split_words:"true" default:"false"`
+}
+
+func (c *DBConfiguration) Validate() error {
+	return nil
+}
+
+// JWTConfiguration holds all the JWT related configuration.
+type JWTConfiguration struct {
+	Secret           string         `json:"secret"`
+	Exp              int            `json:"exp"`
+	Aud              string         `json:"aud"`
+	AdminGroupName   string         `json:"admin_group_name" split_words:"true"`
+	AdminRoles       []string       `json:"admin_roles" split_words:"true"`
+	DefaultGroupName string         `json:"default_group_name" split_words:"true"`
+	Issuer           string         `json:"issuer"`
+	KeyID            string         `json:"key_id" split_words:"true"`
+	Keys             JwtKeysDecoder `json:"keys"`
+	ValidMethods     []string       `json:"-"`
+}
+
+type MFAFactorTypeConfiguration struct {
+	EnrollEnabled bool `json:"enroll_enabled" split_words:"true" default:"true"`
+	VerifyEnabled bool `json:"verify_enabled" split_words:"true" default:"true"`
+}
+
+type PhoneFactorTypeConfiguration struct {
+	// Default to false in order to ensure Phone MFA is opt-in
+	EnrollEnabled bool               `json:"enroll_enabled" split_words:"true" default:"false"`
+	VerifyEnabled bool               `json:"verify_enabled" split_words:"true" default:"false"`
+	OtpLength     int                `json:"otp_length" split_words:"true"`
+	SMSTemplate   *template.Template `json:"-"`
+	MaxFrequency  time.Duration      `json:"max_frequency" split_words:"true"`
+	Template      string             `json:"template"`
+}
+
+// MFAConfiguration holds all the MFA related Configuration
+type MFAConfiguration struct {
+	ChallengeExpiryDuration     float64                      `json:"challenge_expiry_duration" default:"300" split_words:"true"`
+	FactorExpiryDuration        time.Duration                `json:"factor_expiry_duration" default:"300s" split_words:"true"`
+	RateLimitChallengeAndVerify float64                      `split_words:"true" default:"15"`
+	MaxEnrolledFactors          float64                      `split_words:"true" default:"10"`
+	MaxVerifiedFactors          int                          `split_words:"true" default:"10"`
+	Phone                       PhoneFactorTypeConfiguration `split_words:"true"`
+	TOTP                        MFAFactorTypeConfiguration   `split_words:"true"`
+}
+
+type APIConfiguration struct {
+	Host               string
+	Port               string `envconfig:"PORT" default:"8081"`
+	Endpoint           string
+	RequestIDHeader    string        `envconfig:"REQUEST_ID_HEADER"`
+	ExternalURL        string        `json:"external_url" envconfig:"API_EXTERNAL_URL"`
+	MaxRequestDuration time.Duration `json:"max_request_duration" split_words:"true" default:"10s"`
+}
+
+func (a *APIConfiguration) Validate() error {
+	_, err := url.ParseRequestURI(a.ExternalURL)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+type CookieConfiguration struct {
+	Key      string `json:"key"`
+	Domain   string `json:"domain"`
+	Duration int    `json:"duration"`
+}
+
+type MultiProjectConfiguration struct {
+	Enabled                   bool          `json:"enabled" split_words:"true"`
+	ConfigFile                string        `json:"config_file" split_words:"true"`
+	ProjectsJSON              string        `json:"projects_json" split_words:"true"`
+	ConfigURL                 string        `json:"config_url" split_words:"true"`
+	ConfigBearerToken         string        `json:"-" split_words:"true"`
+	DerivedConfigEnabled      bool          `json:"derived_config_enabled" split_words:"true"`
+	ProjectRefHeader          string        `json:"project_ref_header" split_words:"true" default:"X-Supabase-Project-Ref"`
+	HostSuffix                string        `json:"host_suffix" split_words:"true"`
+	PathPrefix                string        `json:"path_prefix" split_words:"true" default:"/p/"`
+	CacheTTL                  time.Duration `json:"cache_ttl" split_words:"true" default:"1m"`
+	RuntimeDialConcurrency    int           `json:"runtime_dial_concurrency" split_words:"true" default:"8"`
+	RuntimeDialFailureBackoff time.Duration `json:"runtime_dial_failure_backoff" split_words:"true" default:"5s"`
+	ReloadSecret              string        `json:"reload_secret" split_words:"true"`
+	ReloadHeader              string        `json:"reload_header" split_words:"true" default:"X-GoTrue-MultiProject-Reload-Secret"`
+	RequireProjectScopedAdmin bool          `json:"require_project_scoped_admin" split_words:"true"`
+	PublicAPIBase             string        `json:"public_api_base" split_words:"true"`
+	DBHost                    string        `json:"db_host" split_words:"true"`
+	DBPort                    string        `json:"db_port" split_words:"true" default:"5432"`
+	DBUser                    string        `json:"db_user" split_words:"true"`
+	DBPassword                string        `json:"db_password" split_words:"true"`
+	DBSSLMode                 string        `json:"db_sslmode" envconfig:"DB_SSLMODE" default:"require"` // split_words would read DBSSL_MODE
+	DBNamePrefix              string        `json:"db_name_prefix" split_words:"true" default:"tenant_"`
+	JWTMasterSecret           string        `json:"jwt_master_secret" split_words:"true"`
+}
+
+func (c *MultiProjectConfiguration) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if c.ConfigFile == "" && c.ProjectsJSON == "" && c.ConfigURL == "" && !c.DerivedConfigEnabled {
+		return errors.New("multi-project config requires GOTRUE_MULTI_PROJECT_CONFIG_FILE, GOTRUE_MULTI_PROJECT_PROJECTS_JSON, GOTRUE_MULTI_PROJECT_CONFIG_URL, or GOTRUE_MULTI_PROJECT_DERIVED_CONFIG_ENABLED")
+	}
+	if c.ConfigURL != "" {
+		u, err := url.Parse(c.ConfigURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return errors.New("multi-project config_url must be an absolute HTTP(S) URL")
+		}
+	}
+	if c.ProjectRefHeader == "" {
+		return errors.New("multi-project project_ref_header must not be empty")
+	}
+	if c.PathPrefix == "" || !strings.HasPrefix(c.PathPrefix, "/") || !strings.HasSuffix(c.PathPrefix, "/") {
+		return errors.New("multi-project path_prefix must start and end with /")
+	}
+	if c.CacheTTL < 0 {
+		return errors.New("multi-project cache_ttl must not be negative")
+	}
+	if c.RuntimeDialConcurrency < 0 {
+		return errors.New("multi-project runtime_dial_concurrency must not be negative")
+	}
+	if c.RuntimeDialFailureBackoff < 0 {
+		return errors.New("multi-project runtime_dial_failure_backoff must not be negative")
+	}
+	if c.DerivedConfigEnabled {
+		if c.PublicAPIBase == "" {
+			return errors.New("multi-project derived config requires GOTRUE_MULTI_PROJECT_PUBLIC_API_BASE")
+		}
+		if c.DBHost == "" || c.DBUser == "" || c.DBPassword == "" {
+			return errors.New("multi-project derived config requires GOTRUE_MULTI_PROJECT_DB_HOST, DB_USER, and DB_PASSWORD")
+		}
+		if c.JWTMasterSecret == "" {
+			return errors.New("multi-project derived config requires GOTRUE_MULTI_PROJECT_JWT_MASTER_SECRET")
+		}
+	}
+	return nil
+}
+
+type SessionsConfiguration struct {
+	Timebox           *time.Duration `json:"timebox"`
+	InactivityTimeout *time.Duration `json:"inactivity_timeout,omitempty" split_words:"true"`
+
+	SinglePerUser bool     `json:"single_per_user" split_words:"true"`
+	Tags          []string `json:"tags,omitempty"`
+}
+
+func (c *SessionsConfiguration) Validate() error {
+	if c.Timebox == nil {
+		return nil
+	}
+
+	if *c.Timebox <= time.Duration(0) {
+		return fmt.Errorf("conf: session timebox duration must be positive when set, was %v", (*c.Timebox).String())
+	}
+
+	return nil
+}
+
+type PasswordRequiredCharacters []string
+
+func (v *PasswordRequiredCharacters) Decode(value string) error {
+	parts := strings.Split(value, ":")
+
+	for i := 0; i < len(parts)-1; i += 1 {
+		part := parts[i]
+
+		if part == "" {
+			continue
+		}
+
+		// part ended in escape character, so it should be joined with the next one
+		if part[len(part)-1] == '\\' {
+			parts[i] = part[0:len(part)-1] + ":" + parts[i+1]
+			parts[i+1] = ""
+			continue
+		}
+	}
+
+	for _, part := range parts {
+		if part != "" {
+			*v = append(*v, part)
+		}
+	}
+
+	return nil
+}
+
+// HIBPBloomConfiguration configures a bloom cache for pwned passwords. Use
+// this tool to gauge the Items and FalsePositives values:
+// https://hur.st/bloomfilter
+type HIBPBloomConfiguration struct {
+	Enabled        bool    `json:"enabled"`
+	Items          uint    `json:"items" default:"100000"`
+	FalsePositives float64 `json:"false_positives" split_words:"true" default:"0.0000099"`
+}
+
+type HIBPConfiguration struct {
+	Enabled    bool `json:"enabled"`
+	FailClosed bool `json:"fail_closed" split_words:"true"`
+
+	UserAgent string `json:"user_agent" split_words:"true" default:"https://github.com/supabase/gotrue"`
+
+	Bloom HIBPBloomConfiguration `json:"bloom"`
+}
+
+type PasswordConfiguration struct {
+	MinLength int `json:"min_length" split_words:"true"`
+
+	RequiredCharacters PasswordRequiredCharacters `json:"required_characters" split_words:"true"`
+
+	HIBP HIBPConfiguration `json:"hibp"`
+}
+
+// GlobalConfiguration holds all the configuration that applies to all instances.
+type GlobalConfiguration struct {
+	API                     APIConfiguration
+	DB                      DBConfiguration
+	External                ProviderConfiguration
+	Logging                 LoggingConfig  `envconfig:"LOG"`
+	Profiler                ProfilerConfig `envconfig:"PROFILER"`
+	OperatorToken           string         `split_words:"true" required:"false"`
+	Tracing                 TracingConfig
+	Metrics                 MetricsConfig
+	SMTP                    SMTPConfiguration
+	RateLimitHeader         string  `split_words:"true"`
+	RateLimitEmailSent      float64 `split_words:"true" default:"30"`
+	RateLimitSmsSent        float64 `split_words:"true" default:"30"`
+	RateLimitVerify         float64 `split_words:"true" default:"30"`
+	RateLimitTokenRefresh   float64 `split_words:"true" default:"150"`
+	RateLimitSso            float64 `split_words:"true" default:"30"`
+	RateLimitAnonymousUsers float64 `split_words:"true" default:"30"`
+	RateLimitOtp            float64 `split_words:"true" default:"30"`
+
+	SiteURL                  string   `json:"site_url" split_words:"true"`
+	ProjectRef               string   `json:"project_ref" split_words:"true"`
+	URIAllowList             []string `json:"uri_allow_list" split_words:"true"`
+	URIAllowListMap          map[string]glob.Glob
+	MultiProject             MultiProjectConfiguration             `json:"multi_project" split_words:"true"`
+	DynamicRedirectValidator DynamicRedirectValidatorConfiguration `json:"dynamic_redirect_validator" split_words:"true"`
+	Password                 PasswordConfiguration                 `json:"password"`
+	JWT                      JWTConfiguration                      `json:"jwt"`
+	Mailer                   MailerConfiguration                   `json:"mailer"`
+	Sms                      SmsProviderConfiguration              `json:"sms"`
+	DisableSignup            bool                                  `json:"disable_signup" split_words:"true"`
+	Hook                     HookConfiguration                     `json:"hook" split_words:"true"`
+	Security                 SecurityConfiguration                 `json:"security"`
+	Sessions                 SessionsConfiguration                 `json:"sessions"`
+	MFA                      MFAConfiguration                      `json:"MFA"`
+	Cookie                   CookieConfiguration                   `json:"cookies"`
+	SAML                     SAMLConfiguration                     `json:"saml"`
+	CORS                     CORSConfiguration                     `json:"cors"`
+}
+
+type CORSConfiguration struct {
+	AllowedHeaders []string `json:"allowed_headers" split_words:"true"`
+}
+
+type DynamicRedirectValidatorConfiguration struct {
+	Enabled         bool   `json:"enabled" split_words:"true"`
+	URL             string `json:"url" split_words:"true"`
+	Token           string `json:"token" split_words:"true"`
+	TimeoutSeconds  int    `json:"timeout_seconds" split_words:"true"`
+	CacheTTLSeconds int    `json:"cache_ttl_seconds" split_words:"true"`
+}
+
+func (c *DynamicRedirectValidatorConfiguration) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if c.URL == "" {
+		return errors.New("GOTRUE_DYNAMIC_REDIRECT_VALIDATOR_URL is required when GOTRUE_DYNAMIC_REDIRECT_VALIDATOR_ENABLED is true")
+	}
+	if _, err := url.ParseRequestURI(c.URL); err != nil {
+		return errors.New("GOTRUE_DYNAMIC_REDIRECT_VALIDATOR_URL must be a valid URL")
+	}
+	return nil
+}
+
+func (c *CORSConfiguration) AllAllowedHeaders(defaults []string) []string {
+	set := make(map[string]bool)
+	for _, header := range defaults {
+		set[header] = true
+	}
+
+	var result []string
+	result = append(result, defaults...)
+
+	for _, header := range c.AllowedHeaders {
+		if !set[header] {
+			result = append(result, header)
+		}
+
+		set[header] = true
+	}
+
+	return result
+}
+
+// EmailContentConfiguration holds the configuration for emails, both subjects and template URLs.
+type EmailContentConfiguration struct {
+	Invite           string `json:"invite"`
+	Confirmation     string `json:"confirmation"`
+	Recovery         string `json:"recovery"`
+	EmailChange      string `json:"email_change" split_words:"true"`
+	MagicLink        string `json:"magic_link" split_words:"true"`
+	Reauthentication string `json:"reauthentication"`
+}
+
+type ProviderConfiguration struct {
+	AnonymousUsers          AnonymousProviderConfiguration `json:"anonymous_users" split_words:"true"`
+	Apple                   OAuthProviderConfiguration     `json:"apple"`
+	Azure                   OAuthProviderConfiguration     `json:"azure"`
+	Bitbucket               OAuthProviderConfiguration     `json:"bitbucket"`
+	Discord                 OAuthProviderConfiguration     `json:"discord"`
+	Facebook                OAuthProviderConfiguration     `json:"facebook"`
+	Figma                   OAuthProviderConfiguration     `json:"figma"`
+	Fly                     OAuthProviderConfiguration     `json:"fly"`
+	Github                  OAuthProviderConfiguration     `json:"github"`
+	Gitlab                  OAuthProviderConfiguration     `json:"gitlab"`
+	Google                  OAuthProviderConfiguration     `json:"google"`
+	Kakao                   OAuthProviderConfiguration     `json:"kakao"`
+	Notion                  OAuthProviderConfiguration     `json:"notion"`
+	Keycloak                OAuthProviderConfiguration     `json:"keycloak"`
+	Linkedin                OAuthProviderConfiguration     `json:"linkedin"`
+	LinkedinOIDC            OAuthProviderConfiguration     `json:"linkedin_oidc" envconfig:"LINKEDIN_OIDC"`
+	Spotify                 OAuthProviderConfiguration     `json:"spotify"`
+	Slack                   OAuthProviderConfiguration     `json:"slack"`
+	SlackOIDC               OAuthProviderConfiguration     `json:"slack_oidc" envconfig:"SLACK_OIDC"`
+	Twitter                 OAuthProviderConfiguration     `json:"twitter"`
+	Twitch                  OAuthProviderConfiguration     `json:"twitch"`
+	WorkOS                  OAuthProviderConfiguration     `json:"workos"`
+	Email                   EmailProviderConfiguration     `json:"email"`
+	Phone                   PhoneProviderConfiguration     `json:"phone"`
+	Zoom                    OAuthProviderConfiguration     `json:"zoom"`
+	IosBundleId             string                         `json:"ios_bundle_id" split_words:"true"`
+	RedirectURL             string                         `json:"redirect_url"`
+	AllowedIdTokenIssuers   []string                       `json:"allowed_id_token_issuers" split_words:"true"`
+	FlowStateExpiryDuration time.Duration                  `json:"flow_state_expiry_duration" split_words:"true"`
+}
+
+type SMTPConfiguration struct {
+	MaxFrequency time.Duration `json:"max_frequency" split_words:"true"`
+	Host         string        `json:"host"`
+	Port         int           `json:"port,omitempty" default:"587"`
+	User         string        `json:"user"`
+	Pass         string        `json:"pass,omitempty"`
+	AdminEmail   string        `json:"admin_email" split_words:"true"`
+	SenderName   string        `json:"sender_name" split_words:"true"`
+}
+
+func (c *SMTPConfiguration) Validate() error {
+	return nil
+}
+
+type MailerConfiguration struct {
+	Autoconfirm                 bool `json:"autoconfirm"`
+	AllowUnverifiedEmailSignIns bool `json:"allow_unverified_email_sign_ins" split_words:"true" default:"false"`
+
+	Subjects  EmailContentConfiguration `json:"subjects"`
+	Templates EmailContentConfiguration `json:"templates"`
+	URLPaths  EmailContentConfiguration `json:"url_paths"`
+
+	SecureEmailChangeEnabled bool `json:"secure_email_change_enabled" split_words:"true" default:"true"`
+
+	OtpExp    uint `json:"otp_exp" split_words:"true"`
+	OtpLength int  `json:"otp_length" split_words:"true"`
+}
+
+type PhoneProviderConfiguration struct {
+	Enabled bool `json:"enabled" default:"false"`
+}
+
+type SmsProviderConfiguration struct {
+	Autoconfirm       bool               `json:"autoconfirm"`
+	MaxFrequency      time.Duration      `json:"max_frequency" split_words:"true"`
+	OtpExp            uint               `json:"otp_exp" split_words:"true"`
+	OtpLength         int                `json:"otp_length" split_words:"true"`
+	Provider          string             `json:"provider"`
+	Template          string             `json:"template"`
+	TestOTP           map[string]string  `json:"test_otp" split_words:"true"`
+	TestOTPValidUntil Time               `json:"test_otp_valid_until" split_words:"true"`
+	SMSTemplate       *template.Template `json:"-"`
+
+	Twilio       TwilioProviderConfiguration       `json:"twilio"`
+	TwilioVerify TwilioVerifyProviderConfiguration `json:"twilio_verify" split_words:"true"`
+	Messagebird  MessagebirdProviderConfiguration  `json:"messagebird"`
+	Textlocal    TextlocalProviderConfiguration    `json:"textlocal"`
+	Vonage       VonageProviderConfiguration       `json:"vonage"`
+}
+
+func (c *SmsProviderConfiguration) GetTestOTP(phone string, now time.Time) (string, bool) {
+	if c.TestOTP != nil && (c.TestOTPValidUntil.Time.IsZero() || now.Before(c.TestOTPValidUntil.Time)) {
+		testOTP, ok := c.TestOTP[phone]
+		return testOTP, ok
+	}
+
+	return "", false
+}
+
+type TwilioProviderConfiguration struct {
+	AccountSid        string `json:"account_sid" split_words:"true"`
+	AuthToken         string `json:"auth_token" split_words:"true"`
+	MessageServiceSid string `json:"message_service_sid" split_words:"true"`
+	ContentSid        string `json:"content_sid" split_words:"true"`
+}
+
+type TwilioVerifyProviderConfiguration struct {
+	AccountSid        string `json:"account_sid" split_words:"true"`
+	AuthToken         string `json:"auth_token" split_words:"true"`
+	MessageServiceSid string `json:"message_service_sid" split_words:"true"`
+}
+
+type MessagebirdProviderConfiguration struct {
+	AccessKey  string `json:"access_key" split_words:"true"`
+	Originator string `json:"originator" split_words:"true"`
+}
+
+type TextlocalProviderConfiguration struct {
+	ApiKey string `json:"api_key" split_words:"true"`
+	Sender string `json:"sender" split_words:"true"`
+}
+
+type VonageProviderConfiguration struct {
+	ApiKey    string `json:"api_key" split_words:"true"`
+	ApiSecret string `json:"api_secret" split_words:"true"`
+	From      string `json:"from" split_words:"true"`
+}
+
+type CaptchaConfiguration struct {
+	Enabled  bool   `json:"enabled" default:"false"`
+	Provider string `json:"provider" default:"hcaptcha"`
+	Secret   string `json:"provider_secret"`
+}
+
+func (c *CaptchaConfiguration) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+
+	if c.Provider != "hcaptcha" && c.Provider != "turnstile" {
+		return fmt.Errorf("unsupported captcha provider: %s", c.Provider)
+	}
+
+	c.Secret = strings.TrimSpace(c.Secret)
+
+	if c.Secret == "" {
+		return errors.New("captcha provider secret is empty")
+	}
+
+	return nil
+}
+
+// DatabaseEncryptionConfiguration configures Auth to encrypt certain columns.
+// Once Encrypt is set to true, data will start getting encrypted with the
+// provided encryption key. Setting it to false just stops encryption from
+// going on further, but DecryptionKeys would have to contain the same key so
+// the encrypted data remains accessible.
+type DatabaseEncryptionConfiguration struct {
+	Encrypt bool `json:"encrypt"`
+
+	EncryptionKeyID string `json:"encryption_key_id" split_words:"true"`
+	EncryptionKey   string `json:"-" split_words:"true"`
+
+	DecryptionKeys map[string]string `json:"-" split_words:"true"`
+}
+
+func (c *DatabaseEncryptionConfiguration) Validate() error {
+	if c.Encrypt {
+		if c.EncryptionKeyID == "" {
+			return errors.New("conf: encryption key ID must be specified")
+		}
+
+		decodedKey, err := base64.RawURLEncoding.DecodeString(c.EncryptionKey)
+		if err != nil {
+			return err
+		}
+
+		if len(decodedKey) != 256/8 {
+			return errors.New("conf: encryption key is not 256 bits")
+		}
+
+		if c.DecryptionKeys == nil || c.DecryptionKeys[c.EncryptionKeyID] == "" {
+			return errors.New("conf: encryption key must also be present in decryption keys")
+		}
+	}
+
+	for id, key := range c.DecryptionKeys {
+		decodedKey, err := base64.RawURLEncoding.DecodeString(key)
+		if err != nil {
+			return err
+		}
+
+		if len(decodedKey) != 256/8 {
+			return fmt.Errorf("conf: decryption key with ID %q must be 256 bits", id)
+		}
+	}
+
+	return nil
+}
+
+type SecurityConfiguration struct {
+	Captcha                               CaptchaConfiguration `json:"captcha"`
+	RefreshTokenRotationEnabled           bool                 `json:"refresh_token_rotation_enabled" split_words:"true" default:"true"`
+	RefreshTokenReuseInterval             int                  `json:"refresh_token_reuse_interval" split_words:"true"`
+	UpdatePasswordRequireReauthentication bool                 `json:"update_password_require_reauthentication" split_words:"true"`
+	ManualLinkingEnabled                  bool                 `json:"manual_linking_enabled" split_words:"true" default:"false"`
+
+	DBEncryption DatabaseEncryptionConfiguration `json:"database_encryption" split_words:"true"`
+}
+
+func (c *SecurityConfiguration) Validate() error {
+	if err := c.Captcha.Validate(); err != nil {
+		return err
+	}
+
+	if err := c.DBEncryption.Validate(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func loadEnvironment(filename string) error {
+	var err error
+	if filename != "" {
+		err = godotenv.Overload(filename)
+	} else {
+		err = godotenv.Load()
+		// handle if .env file does not exist, this is OK
+		if os.IsNotExist(err) {
+			return nil
+		}
+	}
+	return err
+}
+
+// Moving away from the existing HookConfig so we can get a fresh start.
+type HookConfiguration struct {
+	MFAVerificationAttempt      ExtensibilityPointConfiguration `json:"mfa_verification_attempt" split_words:"true"`
+	PasswordVerificationAttempt ExtensibilityPointConfiguration `json:"password_verification_attempt" split_words:"true"`
+	CustomAccessToken           ExtensibilityPointConfiguration `json:"custom_access_token" split_words:"true"`
+	SendEmail                   ExtensibilityPointConfiguration `json:"send_email" split_words:"true"`
+	SendSMS                     ExtensibilityPointConfiguration `json:"send_sms" split_words:"true"`
+}
+
+type HTTPHookSecrets []string
+
+func (h *HTTPHookSecrets) Decode(value string) error {
+	parts := strings.Split(value, "|")
+	for _, part := range parts {
+		if part != "" {
+			*h = append(*h, part)
+		}
+	}
+
+	return nil
+}
+
+type ExtensibilityPointConfiguration struct {
+	URI      string `json:"uri"`
+	Enabled  bool   `json:"enabled"`
+	HookName string `json:"hook_name"`
+	// We use | as a separator for keys and : as a separator for keys within a keypair. For instance: v1,whsec_test|v1a,whpk_myother:v1a,whsk_testkey|v1,whsec_secret3
+	HTTPHookSecrets HTTPHookSecrets `json:"secrets" envconfig:"secrets"`
+}
+
+func (h *HookConfiguration) Validate() error {
+	points := []ExtensibilityPointConfiguration{
+		h.MFAVerificationAttempt,
+		h.PasswordVerificationAttempt,
+		h.CustomAccessToken,
+		h.SendSMS,
+		h.SendEmail,
+	}
+	for _, point := range points {
+		if err := point.ValidateExtensibilityPoint(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *ExtensibilityPointConfiguration) ValidateExtensibilityPoint() error {
+	if e.URI == "" {
+		return nil
+	}
+	u, err := url.Parse(e.URI)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "pg-functions":
+		return validatePostgresPath(u)
+	case "http":
+		hostname := u.Hostname()
+		if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" || hostname == "host.docker.internal" {
+			return validateHTTPHookSecrets(e.HTTPHookSecrets)
+		}
+		return fmt.Errorf("only localhost, 127.0.0.1, and ::1 are supported with http")
+	case "https":
+		return validateHTTPHookSecrets(e.HTTPHookSecrets)
+	default:
+		return fmt.Errorf("only postgres hooks and HTTPS functions are supported at the moment")
+	}
+}
+
+func validatePostgresPath(u *url.URL) error {
+	pathParts := strings.Split(u.Path, "/")
+	if len(pathParts) < 3 {
+		return fmt.Errorf("URI path does not contain enough parts")
+	}
+
+	schema := pathParts[1]
+	table := pathParts[2]
+	// Validate schema and table names
+	if !postgresNamesRegexp.MatchString(schema) {
+		return fmt.Errorf("invalid schema name: %s", schema)
+	}
+	if !postgresNamesRegexp.MatchString(table) {
+		return fmt.Errorf("invalid table name: %s", table)
+	}
+	return nil
+}
+
+func isValidSecretFormat(secret string) bool {
+	return symmetricSecretFormat.MatchString(secret) || asymmetricSecretFormat.MatchString(secret)
+}
+
+func validateHTTPHookSecrets(secrets []string) error {
+	for _, secret := range secrets {
+		if !isValidSecretFormat(secret) {
+			return fmt.Errorf("invalid secret format")
+		}
+	}
+	return nil
+}
+
+func (e *ExtensibilityPointConfiguration) PopulateExtensibilityPoint() error {
+	u, err := url.Parse(e.URI)
+	if err != nil {
+		return err
+	}
+	if u.Scheme == "pg-functions" {
+		pathParts := strings.Split(u.Path, "/")
+		e.HookName = fmt.Sprintf("%q.%q", pathParts[1], pathParts[2])
+	}
+	return nil
+}
+
+func LoadGlobal(filename string) (*GlobalConfiguration, error) {
+	if err := loadEnvironment(filename); err != nil {
+		return nil, err
+	}
+
+	config := new(GlobalConfiguration)
+
+	// although the package is called "auth" it used to be called "gotrue"
+	// so environment configs will remain to be called "GOTRUE"
+	if err := envconfig.Process("gotrue", config); err != nil {
+		return nil, err
+	}
+
+	return config, config.Prepare()
+}
+
+func (config *GlobalConfiguration) Prepare() error {
+	if err := config.ApplyDefaults(); err != nil {
+		return err
+	}
+
+	if err := config.Validate(); err != nil {
+		return err
+	}
+
+	if config.Hook.PasswordVerificationAttempt.Enabled {
+		if err := config.Hook.PasswordVerificationAttempt.PopulateExtensibilityPoint(); err != nil {
+			return err
+		}
+	}
+
+	if config.Hook.SendSMS.Enabled {
+		if err := config.Hook.SendSMS.PopulateExtensibilityPoint(); err != nil {
+			return err
+		}
+	}
+	if config.Hook.SendEmail.Enabled {
+		if err := config.Hook.SendEmail.PopulateExtensibilityPoint(); err != nil {
+			return err
+		}
+	}
+
+	if config.Hook.MFAVerificationAttempt.Enabled {
+		if err := config.Hook.MFAVerificationAttempt.PopulateExtensibilityPoint(); err != nil {
+			return err
+		}
+	}
+
+	if config.Hook.CustomAccessToken.Enabled {
+		if err := config.Hook.CustomAccessToken.PopulateExtensibilityPoint(); err != nil {
+			return err
+		}
+	}
+
+	if config.SAML.Enabled {
+		if err := config.SAML.PopulateFields(config.API.ExternalURL); err != nil {
+			return err
+		}
+	} else {
+		config.SAML.PrivateKey = ""
+	}
+
+	if config.Sms.Provider != "" {
+		SMSTemplate := config.Sms.Template
+		if SMSTemplate == "" {
+			SMSTemplate = "Your code is {{ .Code }}"
+		}
+		template, err := template.New("").Parse(SMSTemplate)
+		if err != nil {
+			return err
+		}
+		config.Sms.SMSTemplate = template
+	}
+
+	if config.MFA.Phone.EnrollEnabled || config.MFA.Phone.VerifyEnabled {
+		smsTemplate := config.MFA.Phone.Template
+		if smsTemplate == "" {
+			smsTemplate = "Your code is {{ .Code }}"
+		}
+		template, err := template.New("").Parse(smsTemplate)
+		if err != nil {
+			return err
+		}
+		config.MFA.Phone.SMSTemplate = template
+	}
+
+	return nil
+}
+
+// ApplyDefaults sets defaults for a GlobalConfiguration
+func (config *GlobalConfiguration) ApplyDefaults() error {
+	if config.MultiProject.ProjectRefHeader == "" {
+		config.MultiProject.ProjectRefHeader = "X-Supabase-Project-Ref"
+	}
+	if config.MultiProject.PathPrefix == "" {
+		config.MultiProject.PathPrefix = "/p/"
+	}
+	if config.MultiProject.CacheTTL == 0 {
+		config.MultiProject.CacheTTL = time.Minute
+	}
+	if config.MultiProject.ReloadHeader == "" {
+		config.MultiProject.ReloadHeader = "X-GoTrue-MultiProject-Reload-Secret"
+	}
+	if config.MultiProject.DBPort == "" {
+		config.MultiProject.DBPort = "5432"
+	}
+	if config.MultiProject.DBSSLMode == "" {
+		config.MultiProject.DBSSLMode = "require"
+	}
+	if config.MultiProject.DBNamePrefix == "" {
+		config.MultiProject.DBNamePrefix = "tenant_"
+	}
+
+	if config.JWT.AdminGroupName == "" {
+		config.JWT.AdminGroupName = "admin"
+	}
+
+	if config.JWT.AdminRoles == nil || len(config.JWT.AdminRoles) == 0 {
+		config.JWT.AdminRoles = []string{"service_role", "supabase_admin"}
+	}
+
+	if config.JWT.Exp == 0 {
+		config.JWT.Exp = 3600
+	}
+
+	if config.JWT.Keys == nil || len(config.JWT.Keys) == 0 {
+		if config.JWT.Secret == "" {
+			if !config.MultiProject.Enabled {
+				return errors.New("GOTRUE_JWT_SECRET is required")
+			}
+		} else {
+			// transform the secret into a JWK for consistency
+			privKey, err := jwk.FromRaw([]byte(config.JWT.Secret))
+			if err != nil {
+				return err
+			}
+			if config.JWT.KeyID != "" {
+				if err := privKey.Set(jwk.KeyIDKey, config.JWT.KeyID); err != nil {
+					return err
+				}
+			}
+			if privKey.Algorithm().String() == "" {
+				if err := privKey.Set(jwk.AlgorithmKey, jwt.SigningMethodHS256.Name); err != nil {
+					return err
+				}
+			}
+			if err := privKey.Set(jwk.KeyUsageKey, "sig"); err != nil {
+				return err
+			}
+			if len(privKey.KeyOps()) == 0 {
+				if err := privKey.Set(jwk.KeyOpsKey, jwk.KeyOperationList{jwk.KeyOpSign, jwk.KeyOpVerify}); err != nil {
+					return err
+				}
+			}
+			pubKey, err := privKey.PublicKey()
+			if err != nil {
+				return err
+			}
+			config.JWT.Keys = make(JwtKeysDecoder)
+			config.JWT.Keys[config.JWT.KeyID] = JwkInfo{
+				PublicKey:  pubKey,
+				PrivateKey: privKey,
+			}
+		}
+	}
+
+	if config.JWT.ValidMethods == nil {
+		config.JWT.ValidMethods = []string{}
+		for _, key := range config.JWT.Keys {
+			alg := GetSigningAlg(key.PublicKey)
+			config.JWT.ValidMethods = append(config.JWT.ValidMethods, alg.Alg())
+		}
+
+	}
+
+	if config.Mailer.Autoconfirm && config.Mailer.AllowUnverifiedEmailSignIns {
+		return errors.New("cannot enable both GOTRUE_MAILER_AUTOCONFIRM and GOTRUE_MAILER_ALLOW_UNVERIFIED_EMAIL_SIGN_INS")
+	}
+
+	if config.Mailer.URLPaths.Invite == "" {
+		config.Mailer.URLPaths.Invite = "/verify"
+	}
+
+	if config.Mailer.URLPaths.Confirmation == "" {
+		config.Mailer.URLPaths.Confirmation = "/verify"
+	}
+
+	if config.Mailer.URLPaths.Recovery == "" {
+		config.Mailer.URLPaths.Recovery = "/verify"
+	}
+
+	if config.Mailer.URLPaths.EmailChange == "" {
+		config.Mailer.URLPaths.EmailChange = "/verify"
+	}
+
+	if config.Mailer.OtpExp == 0 {
+		config.Mailer.OtpExp = 86400 // 1 day
+	}
+
+	if config.Mailer.OtpLength == 0 || config.Mailer.OtpLength < 6 || config.Mailer.OtpLength > 10 {
+		// 6-digit otp by default
+		config.Mailer.OtpLength = 6
+	}
+
+	if config.SMTP.MaxFrequency == 0 {
+		config.SMTP.MaxFrequency = 1 * time.Minute
+	}
+
+	if config.Sms.MaxFrequency == 0 {
+		config.Sms.MaxFrequency = 1 * time.Minute
+	}
+
+	if config.Sms.OtpExp == 0 {
+		config.Sms.OtpExp = 60
+	}
+
+	if config.Sms.OtpLength == 0 || config.Sms.OtpLength < 6 || config.Sms.OtpLength > 10 {
+		// 6-digit otp by default
+		config.Sms.OtpLength = 6
+	}
+
+	if config.Sms.TestOTP != nil {
+		formatTestOtps := make(map[string]string)
+		for phone, otp := range config.Sms.TestOTP {
+			phone = strings.ReplaceAll(strings.TrimPrefix(phone, "+"), " ", "")
+			formatTestOtps[phone] = otp
+		}
+		config.Sms.TestOTP = formatTestOtps
+	}
+
+	if len(config.Sms.Template) == 0 {
+		config.Sms.Template = ""
+	}
+
+	if config.Cookie.Key == "" {
+		config.Cookie.Key = "sb"
+	}
+
+	if config.Cookie.Domain == "" {
+		config.Cookie.Domain = ""
+	}
+
+	if config.Cookie.Duration == 0 {
+		config.Cookie.Duration = 86400
+	}
+
+	if config.DynamicRedirectValidator.TimeoutSeconds <= 0 {
+		config.DynamicRedirectValidator.TimeoutSeconds = 3
+	}
+	if config.DynamicRedirectValidator.CacheTTLSeconds <= 0 {
+		config.DynamicRedirectValidator.CacheTTLSeconds = 60
+	}
+
+	if config.URIAllowList == nil {
+		config.URIAllowList = []string{}
+	}
+
+	if config.URIAllowList != nil {
+		config.URIAllowListMap = make(map[string]glob.Glob)
+		for _, uri := range config.URIAllowList {
+			g := glob.MustCompile(uri, '.', '/')
+			config.URIAllowListMap[uri] = g
+		}
+	}
+
+	if config.Password.MinLength < defaultMinPasswordLength {
+		config.Password.MinLength = defaultMinPasswordLength
+	}
+
+	if config.MFA.ChallengeExpiryDuration < defaultChallengeExpiryDuration {
+		config.MFA.ChallengeExpiryDuration = defaultChallengeExpiryDuration
+	}
+
+	if config.MFA.FactorExpiryDuration < defaultFactorExpiryDuration {
+		config.MFA.FactorExpiryDuration = defaultFactorExpiryDuration
+	}
+
+	if config.MFA.Phone.MaxFrequency == 0 {
+		config.MFA.Phone.MaxFrequency = 1 * time.Minute
+	}
+
+	if config.MFA.Phone.OtpLength < 6 || config.MFA.Phone.OtpLength > 10 {
+		// 6-digit otp by default
+		config.MFA.Phone.OtpLength = 6
+	}
+
+	if config.External.FlowStateExpiryDuration < defaultFlowStateExpiryDuration {
+		config.External.FlowStateExpiryDuration = defaultFlowStateExpiryDuration
+	}
+
+	if len(config.External.AllowedIdTokenIssuers) == 0 {
+		config.External.AllowedIdTokenIssuers = append(config.External.AllowedIdTokenIssuers, "https://appleid.apple.com", "https://accounts.google.com")
+	}
+
+	return nil
+}
+
+// Validate validates all of configuration.
+func (c *GlobalConfiguration) Validate() error {
+	if !c.MultiProject.Enabled {
+		if c.API.ExternalURL == "" {
+			return errors.New("GOTRUE_API_EXTERNAL_URL is required")
+		}
+		if c.DB.URL == "" {
+			return errors.New("GOTRUE_DB_DATABASE_URL is required")
+		}
+		if c.SiteURL == "" {
+			return errors.New("GOTRUE_SITE_URL is required")
+		}
+		if c.JWT.Secret == "" && len(c.JWT.Keys) == 0 {
+			return errors.New("GOTRUE_JWT_SECRET or GOTRUE_JWT_KEYS is required")
+		}
+	}
+
+	validatables := []interface {
+		Validate() error
+	}{
+		&c.Tracing,
+		&c.Metrics,
+		&c.SMTP,
+		&c.SAML,
+		&c.Security,
+		&c.Sessions,
+		&c.Hook,
+		&c.MultiProject,
+		&c.DynamicRedirectValidator,
+	}
+	if c.API.ExternalURL != "" {
+		validatables = append(validatables, &c.API)
+	}
+	if c.DB.URL != "" {
+		validatables = append(validatables, &c.DB)
+	}
+	if len(c.JWT.Keys) != 0 {
+		validatables = append(validatables, &c.JWT.Keys)
+	}
+
+	for _, validatable := range validatables {
+		if err := validatable.Validate(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (o *OAuthProviderConfiguration) ValidateOAuth() error {
+	if !o.Enabled {
+		return errors.New("provider is not enabled")
+	}
+	if len(o.ClientID) == 0 {
+		return errors.New("missing OAuth client ID")
+	}
+	if o.Secret == "" {
+		return errors.New("missing OAuth secret")
+	}
+	if o.RedirectURI == "" {
+		return errors.New("missing redirect URI")
+	}
+	return nil
+}
+
+func (t *TwilioProviderConfiguration) Validate() error {
+	if t.AccountSid == "" {
+		return errors.New("missing Twilio account SID")
+	}
+	if t.AuthToken == "" {
+		return errors.New("missing Twilio auth token")
+	}
+	if t.MessageServiceSid == "" {
+		return errors.New("missing Twilio message service SID or Twilio phone number")
+	}
+	return nil
+}
+
+func (t *TwilioVerifyProviderConfiguration) Validate() error {
+	if t.AccountSid == "" {
+		return errors.New("missing Twilio account SID")
+	}
+	if t.AuthToken == "" {
+		return errors.New("missing Twilio auth token")
+	}
+	if t.MessageServiceSid == "" {
+		return errors.New("missing Twilio message service SID or Twilio phone number")
+	}
+	return nil
+}
+
+func (t *MessagebirdProviderConfiguration) Validate() error {
+	if t.AccessKey == "" {
+		return errors.New("missing Messagebird access key")
+	}
+	if t.Originator == "" {
+		return errors.New("missing Messagebird originator")
+	}
+	return nil
+}
+
+func (t *TextlocalProviderConfiguration) Validate() error {
+	if t.ApiKey == "" {
+		return errors.New("missing Textlocal API key")
+	}
+	if t.Sender == "" {
+		return errors.New("missing Textlocal sender")
+	}
+	return nil
+}
+
+func (t *VonageProviderConfiguration) Validate() error {
+	if t.ApiKey == "" {
+		return errors.New("missing Vonage API key")
+	}
+	if t.ApiSecret == "" {
+		return errors.New("missing Vonage API secret")
+	}
+	if t.From == "" {
+		return errors.New("missing Vonage 'from' parameter")
+	}
+	return nil
+}
+
+func (t *SmsProviderConfiguration) IsTwilioVerifyProvider() bool {
+	return t.Provider == "twilio_verify"
+}
